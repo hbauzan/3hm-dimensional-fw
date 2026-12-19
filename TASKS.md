@@ -1,11 +1,11 @@
 ---
 task_id: "TASK-016"
-status: "IN_PROGRESS"
+status: "DONE"
 assigned_architect: "maximum-architect-agent"
 protocol: "transparent-dev-protocol"
 title: "Covariance subspace on curated small corpora (50x3) with 800-prompt holdouts"
 created_at: "2026-12-19T13:17:00-03:00"
-active_slice: "Slice 0"
+active_slice: "DONE"
 ---
 
 # TASK-016: Covariance Subspace, Curated Small Corpora, Double Holdout (`800 × 3`)
@@ -23,9 +23,9 @@ Execute 100% offline R&D per [`roadmap/task-016-cov-subspace-small-corpus-800.ro
 - **HALT**: After Slice 5, stop before any `git merge --no-ff` or `git push`.
 
 ## 3. Tracer Bullet Slices
-- [ ] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-016` `IN_PROGRESS`, validate and notify.
-- [ ] **Slice 1**: Curated small corpora (`50 × 3`) and double holdouts (`800 × 3`) plus fail-closed anti-leakage gate.
-- [ ] **Slice 2**: OAS covariance engine (`cov_lda`, `cov_oneclass`, `baseline_cosine`, `diag_v4`) and `3hm-signal-lab` LanceDB exporter.
-- [ ] **Slice 3**: Offline Metal embedding, full experiment, export to `data/experiments/cov_exp_v1/`, `verify_signal_lab_contract` PASS.
-- [ ] **Slice 4**: Verbatim report `reports/task_016_cov_subspace_report.md` from JSON literals.
-- [ ] **Slice 5**: Cleanup, full gates, `TASK-016` `DONE`, notify, halt before push or merge.
+- [x] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-016` `IN_PROGRESS`, validate and notify.
+- [x] **Slice 1**: Curated small corpora (`50 × 3`) and double holdouts (`800 × 3`) plus fail-closed anti-leakage gate.
+- [x] **Slice 2**: OAS covariance engine (`cov_lda`, `cov_oneclass`, `baseline_cosine`, `diag_v4`) and `3hm-signal-lab` LanceDB exporter.
+- [x] **Slice 3**: Offline Metal embedding, full experiment, export to `data/experiments/cov_exp_v1/`, `verify_signal_lab_contract` PASS.
+- [x] **Slice 4**: Verbatim report `reports/task_016_cov_subspace_report.md` from JSON literals.
+- [x] **Slice 5**: Cleanup, full gates, `TASK-016` `DONE`, notify, halt before push or merge.
