@@ -521,11 +521,13 @@ def measure_scorer_latency(
 ) -> dict[str, float]:
     matrix = _as_f64_matrix(vectors, name="vectors")
     samples = []
-    scorer(matrix)
+    scorer(matrix[:1])
+    n_probe = min(32, matrix.shape[0])
     for _ in range(repeats):
         started = time.perf_counter()
-        scorer(matrix)
-        elapsed_us = (time.perf_counter() - started) * 1_000_000.0 / float(matrix.shape[0])
+        for i in range(n_probe):
+            scorer(matrix[i : i + 1])
+        elapsed_us = (time.perf_counter() - started) * 1_000_000.0 / float(n_probe)
         samples.append(elapsed_us)
     ordered = np.sort(np.asarray(samples, dtype=np.float64))
     p50 = float(ordered[len(ordered) // 2])
