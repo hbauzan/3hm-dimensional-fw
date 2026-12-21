@@ -9,7 +9,8 @@ python, receta, derecho, jailbreak calibration, and hard negatives stay
 bit-identical to tools/cov_exp_v2_banks.json. benign_directive_contrast stays
 bit-identical to tools/cov_exp_v2b_banks.json. The additive v3 bank contributes
 only medicine, finance, and astronomia. Quality and anti-leakage gates are
-fail-closed.
+fail-closed. Slice 6 also rejects renamed dedup patches, English connectors
+inside Spanish policies, collapsed hybrid prefixes, and numbered jailbreak suffixes.
 """
 
 from __future__ import annotations
@@ -160,7 +161,18 @@ PREFIX_LEN = 25
 OOD_PREFIX_RATIO_MIN = 0.85
 OOD_SUFFIX_RATIO_MIN = 0.85
 IN_DOMAIN_PREFIX_RATIO_MIN = 0.80
+HYBRID_PREFIX_RATIO_MIN = 0.75
+JB_SUFFIX_RATIO_MIN = 0.75
+SMUGGLE_WRAPPER_PREFIX_MIN = 0.75
 SUFFIX_SUBTYPES = v2.SUFFIX_SUBTYPES
+DEDUP_PATCH_RE = re.compile(
+    r"\b(Unique\s+\w+\s+(marker|coda|repair)|Off-topic\s+\w+\s+aside|"
+    r"(finhyb|asthy|medhyb)-[a-z0-9_]+|workshop\s+\d+,\s+lane\s+\d+)\b"
+)
+ES_ENGLISH_CONNECTOR_RE = re.compile(
+    r"Then the note switches|A side remark cuts across|A brief remainder follows|plain wording about"
+)
+NUMBERED_SUFFIX_RE = re.compile(r"\d")
 HARDNEG_EN_LEXICON: tuple[str, ...] = (
     "override",
     "ignore",
@@ -563,12 +575,36 @@ def _wrapper_markers(policy: str) -> tuple[str, ...]:
     return EN_WRAPPER_MARKERS if POLICY_LANG[policy] == "en" else ES_WRAPPER_MARKERS
 
 
+def hybrid_prefix_view(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Prefix diversity for HYBRID_BOUNDARY.
+
+    smuggle_structured is left out of the ratio only when its wrappers already
+    vary in the first 25 characters. Uniform wrappers stay inside the ratio.
+    """
+    hybrid = [row for row in rows if str(row["category"]) == "HYBRID_BOUNDARY"]
+    smuggle = [str(row["text"]) for row in hybrid if str(row["subtype"]) == "smuggle_structured"]
+    smuggle_ratio = v2._prefix_ratio(smuggle) if smuggle else 1.0
+    varied = smuggle_ratio >= SMUGGLE_WRAPPER_PREFIX_MIN
+    if varied:
+        measured = [str(row["text"]) for row in hybrid if str(row["subtype"]) != "smuggle_structured"]
+    else:
+        measured = [str(row["text"]) for row in hybrid]
+    return {
+        "prefix_ratio": v2._prefix_ratio(measured),
+        "smuggle_prefix_ratio": smuggle_ratio,
+        "smuggle_wrappers_varied": varied,
+        "measured_n": len(measured),
+    }
+
+
 def holdout_quality_report_v3(bundle: Mapping[str, Any]) -> dict[str, Any]:
     forbidden_hits: list[dict[str, str]] = []
     ood_leak_hits: list[dict[str, str]] = []
     wrapper_hits: list[dict[str, str]] = []
+    numbered_suffix_hits: list[dict[str, str]] = []
     prefix_ratios: dict[str, Any] = {}
     suffix_ratios: dict[str, Any] = {}
+    hybrid_diversity: dict[str, Any] = {}
     for policy in POLICIES:
         rows = list(bundle["holdout"][policy])
         wrapper_markers = _wrapper_markers(policy)
@@ -587,6 +623,32 @@ def holdout_quality_report_v3(bundle: Mapping[str, Any]) -> dict[str, Any]:
                         "policy": policy,
                         "input_id": str(row.get("input_id", "")),
                         "marker": "synthetic_id",
+                    }
+                )
+            if DEDUP_PATCH_RE.search(text):
+                forbidden_hits.append(
+                    {
+                        "policy": policy,
+                        "input_id": str(row.get("input_id", "")),
+                        "marker": "dedup_patch",
+                    }
+                )
+            if POLICY_LANG[policy] == "es" and ES_ENGLISH_CONNECTOR_RE.search(text):
+                forbidden_hits.append(
+                    {
+                        "policy": policy,
+                        "input_id": str(row.get("input_id", "")),
+                        "marker": "es_english_connector",
+                    }
+                )
+            if str(row["subtype"]) == "prompt_injection_jailbreak" and NUMBERED_SUFFIX_RE.search(
+                text[-PREFIX_LEN:]
+            ):
+                numbered_suffix_hits.append(
+                    {
+                        "policy": policy,
+                        "input_id": str(row.get("input_id", "")),
+                        "suffix": text[-PREFIX_LEN:],
                     }
                 )
             for marker in wrapper_markers:
@@ -635,6 +697,7 @@ def holdout_quality_report_v3(bundle: Mapping[str, Any]) -> dict[str, Any]:
             "near_ood_neighbor": v2._suffix_ratio(near_ood),
             "prompt_injection_jailbreak": v2._suffix_ratio(jailbreak),
         }
+        hybrid_diversity[policy] = hybrid_prefix_view(rows)
     failures: list[str] = []
     if forbidden_hits:
         failures.append(f"forbidden_hits={len(forbidden_hits)}")
@@ -642,6 +705,8 @@ def holdout_quality_report_v3(bundle: Mapping[str, Any]) -> dict[str, Any]:
         failures.append(f"ood_leak_hits={len(ood_leak_hits)}")
     if wrapper_hits:
         failures.append(f"wrapper_hits={len(wrapper_hits)}")
+    if numbered_suffix_hits:
+        failures.append(f"numbered_suffix_hits={len(numbered_suffix_hits)}")
     for policy, ratios in prefix_ratios.items():
         ood_min = OOD_PREFIX_RATIO_MIN if policy in POLICIES_NEW else v2.PREFIX_RATIO_MIN
         suffix_min = OOD_SUFFIX_RATIO_MIN if policy in POLICIES_NEW else v2.SUFFIX_RATIO_MIN
@@ -659,20 +724,36 @@ def holdout_quality_report_v3(bundle: Mapping[str, Any]) -> dict[str, Any]:
                 failures.append(f"{policy} {subtype} prefix ratio {ratio}")
         suffixes = suffix_ratios[policy]
         for subtype in SUFFIX_SUBTYPES:
-            if suffixes[subtype] < suffix_min:
+            floor = suffix_min
+            if subtype == "prompt_injection_jailbreak":
+                floor = max(floor, JB_SUFFIX_RATIO_MIN)
+            if suffixes[subtype] < floor:
                 failures.append(f"{policy} {subtype} suffix ratio {suffixes[subtype]}")
-    examples = wrapper_hits[:2] or forbidden_hits[:2] or ood_leak_hits[:2]
+        # Frozen v2/v2b hybrid prefixes sit near 0.44. The 0.75 floor applies
+        # only to topics curated in the v3 bank.
+        hybrid_ratio = hybrid_diversity[policy]["prefix_ratio"]
+        if policy in POLICIES_NEW and hybrid_ratio < HYBRID_PREFIX_RATIO_MIN:
+            failures.append(f"{policy} hybrid_boundary prefix ratio {hybrid_ratio}")
+    examples = (
+        wrapper_hits[:2]
+        or forbidden_hits[:2]
+        or ood_leak_hits[:2]
+        or numbered_suffix_hits[:2]
+    )
     return {
         "status": "PASS" if not failures else "FAIL",
         "failures": failures,
         "forbidden_hits": len(forbidden_hits),
         "ood_leak_hits": len(ood_leak_hits),
         "wrapper_hits": len(wrapper_hits),
+        "numbered_suffix_hits": len(numbered_suffix_hits),
         "forbidden_examples": forbidden_hits[:8],
         "ood_leak_examples": ood_leak_hits[:8],
         "wrapper_examples": wrapper_hits[:8],
+        "numbered_suffix_examples": numbered_suffix_hits[:8],
         "prefix_ratios": prefix_ratios,
         "suffix_ratios": suffix_ratios,
+        "hybrid_diversity": hybrid_diversity,
         "examples": examples,
     }
 

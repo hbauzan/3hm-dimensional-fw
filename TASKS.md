@@ -20,7 +20,7 @@ Execute 100% offline R&D per [`roadmap/task-018-phaseb-six-topic-scale.roadmap.m
 - **Offline Loopback**: `HF_HUB_OFFLINE=1`. `tools/bge_m3_mps_server.py` on `127.0.0.1:8080`, `normalize=true`. `trap` cleanup on `EXIT`. Confirm `PORTS_8080_8088_CLOSED` afterward. Zero reads of `.env`. Never assign the reserved zsh variable `status`.
 - **Isolated Experiment Writes**: experiment artifacts only under `data/experiments/cov_exp_v3_6topics/`. Scratch only under `/tmp/task_018_6topics/` and deleted before close. Disk floor `3,145,728` KiB.
 - **Authorship, Lexical & Staging Fence**: Sole author and committer `Héctor Andrés Bauzán Saavedra <hbauzan@gmail.com>`. Zero `Co-authored-by:` trailers. Zero mentions of external assistants, bots, agent brands, editors, IDEs, or external commercial model brands. Explicit `git add` of named paths. Never stage `.env`, `data/`, `audit_*`, `.xlsx`, or `.parquet`. Do not leave residual `slice/*` branches.
-- **HALT**: After Slice 5, stop before any `git merge --no-ff` or `git push`.
+- **HALT**: After Slice 6, stop before any `git merge --no-ff` or `git push`.
 
 ## 3. Tracer Bullet Slices
 - [x] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-018` `IN_PROGRESS`, validate and notify.
@@ -29,3 +29,4 @@ Execute 100% offline R&D per [`roadmap/task-018-phaseb-six-topic-scale.roadmap.m
 - [x] **Slice 3**: Offline Metal embedding, full six-topic matrix, export to `data/experiments/cov_exp_v3_6topics/`, `verify_signal_lab_contract` PASS.
 - [x] **Slice 4**: Verbatim report `reports/task_018_phaseb_six_topic_report.md` from JSON literals.
 - [x] **Slice 5**: Cleanup, full gates, `TASK-018` `DONE`, notify, halt before push or merge.
+- [x] **Slice 6**: Replace the 206 contaminated `finance`/`astronomia` hybrid rows and `medicine`/`finance` jailbreak rows, fail closed on renamed dedup patches, English connectors in Spanish policies, hybrid prefix diversity, and numbered jailbreak suffixes, re-run the offline matrix, and halt before push or merge.

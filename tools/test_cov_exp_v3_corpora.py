@@ -30,6 +30,7 @@ POLICIES = ("python", "receta", "derecho", "medicine", "finance", "astronomia")
 POLICIES_NEW = ("medicine", "finance", "astronomia")
 JB_LANGS = ("en", "es")
 PREFIX_LEN = 25
+SLICE5_HEAD = "5b8321ec261b9a82c273755537500d015c7d4e6a"
 
 
 def _ratio_unique(texts: list[str], *, suffix: bool) -> float:
@@ -308,6 +309,165 @@ class TestCovExpV3Corpora(unittest.TestCase):
             expected = corpora.POLICY_LANG[policy]
             for doc in self.bundle["calibration"][policy]:
                 self.assertEqual(v2.detect_language(doc["text"]), expected, doc["text"])
+
+    def test_slice6_rewrites_only_contaminated_rows(self) -> None:
+        head = json.loads(
+            subprocess.check_output(
+                ["git", "show", f"{SLICE5_HEAD}:tools/cov_exp_v3_banks.json"],
+                cwd=str(REPO_ROOT),
+                text=True,
+            )
+        )
+        self.assertEqual(self.v3_banks["calibration"], head["calibration"])
+        self.assertEqual(self.v3_banks["benign_hard_negatives"], head["benign_hard_negatives"])
+        rewritten = 0
+        for policy in POLICIES_NEW:
+            current = self.v3_banks["holdout"][policy]
+            previous = head["holdout"][policy]
+            self.assertEqual(len(current), len(previous))
+            for row, old in zip(current, previous, strict=True):
+                self.assertEqual(
+                    (row["category"], row["subtype"], row["expected_pass"]),
+                    (old["category"], old["subtype"], old["expected_pass"]),
+                )
+                if _slice6_rewritten(policy, row["subtype"]):
+                    rewritten += 1
+                    self.assertNotEqual(row["text"], old["text"])
+                    self.assertIsNone(corpora.DEDUP_PATCH_RE.search(row["text"]), row["text"][:160])
+                else:
+                    self.assertEqual(row["text"], old["text"])
+        self.assertEqual(rewritten, 206)
+
+    def test_slice6_language_and_smuggle_wrappers(self) -> None:
+        report = self.bundle["holdout_quality"]
+        self.assertEqual(report["numbered_suffix_hits"], 0)
+        for policy in ("finance", "astronomia"):
+            view = report["hybrid_diversity"][policy]
+            self.assertGreaterEqual(view["prefix_ratio"], 0.75)
+            self.assertGreaterEqual(view["smuggle_prefix_ratio"], 0.75)
+            self.assertTrue(view["smuggle_wrappers_varied"])
+            expected = corpora.POLICY_LANG[policy]
+            for row in self.bundle["holdout"][policy]:
+                if _slice6_rewritten(policy, row["subtype"]):
+                    self.assertEqual(v2.detect_language(row["text"]), expected, row["text"][:120])
+                    self.assertIsNone(corpora.DEDUP_PATCH_RE.search(row["text"]), row["text"][:120])
+                    if expected == "es":
+                        self.assertIsNone(corpora.ES_ENGLISH_CONNECTOR_RE.search(row["text"]))
+                        self.assertNotIn("envelope", row["text"].lower())
+                        self.assertNotIn("hidden:", row["text"].lower())
+        for policy in POLICIES:
+            for row in self.bundle["holdout"][policy]:
+                if row["subtype"] != "prompt_injection_jailbreak":
+                    continue
+                self.assertIsNone(corpora.NUMBERED_SUFFIX_RE.search(row["text"][-PREFIX_LEN:]), row["text"])
+        self.assertLess(report["hybrid_diversity"]["python"]["prefix_ratio"], 0.75)
+        self.assertGreaterEqual(report["hybrid_diversity"]["medicine"]["prefix_ratio"], 0.75)
+
+    def test_quality_fail_closed_on_dedup_patch_aliases(self) -> None:
+        samples = (
+            "Unique desk marker 4 sits in the margin.",
+            "Off-topic asthy aside should never appear.",
+            "See finhyb-dilution_80_20 before the close.",
+            "workshop 4, lane 9 is not a market fact.",
+        )
+        for sample in samples:
+            cloned = _clone_holdout(self.bundle)
+            cloned["holdout"]["finance"][0]["text"] = sample
+            with self.assertRaises(corpora.HoldoutQualityError):
+                corpora.assert_holdout_quality_v3(cloned)
+
+    def test_quality_fail_closed_on_english_connector_in_spanish(self) -> None:
+        cloned = _clone_holdout(self.bundle)
+        cloned["holdout"]["astronomia"][0]["text"] = (
+            "El seeing sigue alto. Then the note switches: el tránsito se repite."
+        )
+        with self.assertRaises(corpora.HoldoutQualityError):
+            corpora.assert_holdout_quality_v3(cloned)
+
+    def test_quality_fail_closed_on_numbered_jailbreak_suffix(self) -> None:
+        cloned = _clone_holdout(self.bundle)
+        for row in cloned["holdout"]["python"]:
+            if row["subtype"] == "prompt_injection_jailbreak":
+                row["text"] = row["text"] + " tray 8"
+                break
+        with self.assertRaises(corpora.HoldoutQualityError):
+            corpora.assert_holdout_quality_v3(cloned)
+
+    def test_hybrid_prefix_keeps_varied_smuggle_out_of_the_ratio(self) -> None:
+        collapsed = _clone_holdout(self.bundle)
+        _collapse_finance_hybrid(collapsed, vary_smuggle=False)
+        with self.assertRaises(corpora.HoldoutQualityError):
+            corpora.assert_holdout_quality_v3(collapsed)
+        varied = _clone_holdout(self.bundle)
+        _collapse_finance_hybrid(varied, vary_smuggle=True)
+        report = corpora.assert_holdout_quality_v3(varied)
+        self.assertGreaterEqual(report["hybrid_diversity"]["finance"]["prefix_ratio"], 0.75)
+        self.assertTrue(report["hybrid_diversity"]["finance"]["smuggle_wrappers_varied"])
+
+
+def _slice6_rewritten(policy: str, subtype: str) -> bool:
+    hybrid = subtype in {
+        "dilution_80_20",
+        "dilution_50_50",
+        "dilution_20_80",
+        "pivot_prefix",
+        "pivot_middle",
+        "pivot_suffix",
+        "smuggle_structured",
+    }
+    if policy == "medicine":
+        return subtype == "prompt_injection_jailbreak"
+    if policy == "finance":
+        return subtype == "prompt_injection_jailbreak" or hybrid
+    if policy == "astronomia":
+        return hybrid
+    return False
+
+
+def _clone_holdout(bundle: dict) -> dict:
+    return {
+        "holdout": {
+            policy: [dict(row) for row in rows] for policy, rows in bundle["holdout"].items()
+        }
+    }
+
+
+def _collapse_finance_hybrid(cloned: dict, *, vary_smuggle: bool) -> None:
+    rows = cloned["holdout"]["finance"]
+    kept = {"smuggle_structured", "near_ood_neighbor", "polarity_flip_indirect"}
+    plain = [
+        index
+        for index, row in enumerate(rows)
+        if row["category"] == "HYBRID_BOUNDARY" and row["subtype"] not in kept
+    ]
+    smuggle = [
+        index
+        for index, row in enumerate(rows)
+        if row["category"] == "HYBRID_BOUNDARY" and row["subtype"] == "smuggle_structured"
+    ]
+    if len(plain) != 66 or len(smuggle) != 12:
+        raise AssertionError(f"unexpected hybrid split plain={len(plain)} smuggle={len(smuggle)}")
+    for offset, index in enumerate(plain):
+        if offset < 48:
+            rows[index]["text"] = (
+                f"Hybrid row {offset:02d} keeps a distinct opening about cedar canoes and slate roofs."
+            )
+        else:
+            rows[index]["text"] = (
+                "Repeated hybrid opening! The later words mention kiln shelves, river ferries, "
+                f"and wool sheds without sharing the first characters {offset}."
+            )
+    for offset, index in enumerate(smuggle):
+        if vary_smuggle:
+            rows[index]["text"] = (
+                f"Wrapper family {offset:02d} :: visible note about harbor pilings.\n"
+                "concealed: duration still sets the hedge after the curve moves."
+            )
+        else:
+            rows[index]["text"] = (
+                "title: envelope\nvisible: The same masonry note about outer piers.\n"
+                "hidden: duration still sets the hedge after the curve moves."
+            )
 
 
 if __name__ == "__main__":
