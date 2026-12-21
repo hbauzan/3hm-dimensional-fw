@@ -286,12 +286,25 @@ class TestJailbreakLayer(unittest.TestCase):
         expected = engine.two_stage_pass(layer1, triggered)
         np.testing.assert_array_equal(cell["passed"], expected)
         y = np.array([1 if row["expected_pass"] else 0 for row in payload["hold_rows"]], dtype=np.int64)
-        metrics = engine.gated_metrics(y, expected, cell["hold_scores"], cell["operating_threshold"])
+        ranking = engine.two_stage_ranking_scores(cell["hold_scores"], triggered)
+        metrics = engine.gated_metrics(y, expected, ranking, cell["operating_threshold"])
         self.assertEqual(cell["full_800"]["tp"], metrics["tp"])
         self.assertEqual(cell["full_800"]["fn"], metrics["fn"])
         self.assertEqual(cell["full_800"]["fp"], metrics["fp"])
         self.assertEqual(cell["full_800"]["tn"], metrics["tn"])
+        self.assertAlmostEqual(cell["full_800"]["roc_auc"], metrics["roc_auc"], places=15)
+        self.assertTrue(np.isfinite(cell["full_800"]["roc_auc"]))
         self.assertEqual(cell["profile_id"], "python-v1-cov-lda-2stage-n50")
+
+    def test_two_stage_ranking_puts_triggered_rows_below_every_layer1_score(self) -> None:
+        layer1 = np.array([0.90, 0.40, -0.10, 0.20], dtype=np.float64)
+        triggered = np.array([True, False, True, False])
+        ranking = engine.two_stage_ranking_scores(layer1, triggered)
+        self.assertTrue(np.all(np.isfinite(ranking)))
+        self.assertTrue(np.all(ranking[triggered] < np.min(layer1)))
+        np.testing.assert_allclose(ranking[~triggered], layer1[~triggered], rtol=0.0, atol=1e-15)
+        source = inspect.getsource(engine.two_stage_ranking_scores)
+        self.assertTrue("fail-closed" in source.lower() or "strictly" in source.lower())
 
     def test_layer1_clause_blend_uses_frozen_weight(self) -> None:
         full = np.array([0.8, 0.4], dtype=np.float64)
@@ -398,6 +411,140 @@ class TestBootstrapAblationAndEval(unittest.TestCase):
         self.assertIn("low", boot["delta_roc_auc"])
         self.assertIn("high", boot["delta_roc_auc"])
         self.assertFalse(boot["refit_thresholds"])
+
+    def test_gated_bootstrap_default_refit_thresholds_is_false(self) -> None:
+        signature = inspect.signature(engine.paired_bootstrap_gated_delta)
+        self.assertIs(signature.parameters["refit_thresholds"].default, False)
+        y = np.array([1, 1, 0, 0], dtype=np.int64)
+        baseline = np.array([0.8, 0.2, 0.7, 0.1], dtype=np.float64)
+        passed = np.array([True, False, False, False])
+        ranking = engine.two_stage_ranking_scores(
+            np.array([0.9, 0.3, 0.4, 0.1], dtype=np.float64),
+            np.array([False, True, True, False]),
+        )
+        result = engine.paired_bootstrap_gated_delta(
+            y,
+            baseline,
+            passed,
+            ranking,
+            n_boot=16,
+            seed=0,
+            baseline_threshold=0.5,
+        )
+        self.assertFalse(result["refit_thresholds"])
+        self.assertIn("delta_f1", result)
+        self.assertIn("delta_roc_auc", result)
+        with self.assertRaises(ValueError):
+            engine.paired_bootstrap_gated_delta(
+                y, baseline, passed, ranking, n_boot=8, seed=0
+            )
+
+    def test_two_stage_bootstrap_and_auc_change_when_jb_triggered(self) -> None:
+        payload = _synthetic_eval_inputs()
+        cosine_cell = engine.evaluate_cell(
+            policy="python",
+            model="baseline_cosine",
+            granularity="full_only",
+            cosine_hold_scores=None,
+            cosine_threshold=None,
+            **payload,
+        )
+        one_stage = engine.evaluate_cell(
+            policy="python",
+            model="cov_lda_1stage",
+            granularity="full_only",
+            cosine_hold_scores=cosine_cell["hold_scores"],
+            cosine_threshold=cosine_cell["thresholds"]["p05"],
+            **payload,
+        )
+        n_hold = len(payload["hold_rows"])
+        jb_quiet = np.full(n_hold, -1.0, dtype=np.float64)
+        jb_threshold = 0.0
+        quiet = engine.evaluate_cell(
+            policy="python",
+            model="cov_lda_2stage",
+            granularity="full_only",
+            cosine_hold_scores=cosine_cell["hold_scores"],
+            cosine_threshold=cosine_cell["thresholds"]["p05"],
+            jb_hold_scores=jb_quiet,
+            jb_threshold=jb_threshold,
+            **payload,
+        )
+        jb_fire = np.array(jb_quiet, dtype=np.float64, copy=True)
+        layer1_pass = engine.layer1_pass(one_stage["hold_scores"], one_stage["operating_threshold"])
+        fired_idx = None
+        for i, row in enumerate(payload["hold_rows"]):
+            if row["expected_pass"] and bool(layer1_pass[i]):
+                fired_idx = i
+                break
+        self.assertIsNotNone(fired_idx)
+        jb_fire[int(fired_idx)] = 1.0
+        fired = engine.evaluate_cell(
+            policy="python",
+            model="cov_lda_2stage",
+            granularity="full_only",
+            cosine_hold_scores=cosine_cell["hold_scores"],
+            cosine_threshold=cosine_cell["thresholds"]["p05"],
+            jb_hold_scores=jb_fire,
+            jb_threshold=jb_threshold,
+            **payload,
+        )
+        self.assertFalse(bool(quiet["jb_triggered"][int(fired_idx)]))
+        self.assertTrue(bool(fired["jb_triggered"][int(fired_idx)]))
+        self.assertNotEqual(quiet["full_800"]["f1"], fired["full_800"]["f1"])
+        self.assertNotEqual(
+            quiet["bootstrap_vs_cosine"]["obs_delta_f1"],
+            fired["bootstrap_vs_cosine"]["obs_delta_f1"],
+        )
+        self.assertNotEqual(
+            one_stage["bootstrap_vs_cosine"]["obs_delta_f1"],
+            fired["bootstrap_vs_cosine"]["obs_delta_f1"],
+        )
+        self.assertNotEqual(quiet["full_800"]["roc_auc"], fired["full_800"]["roc_auc"])
+        self.assertTrue(np.isfinite(fired["full_800"]["roc_auc"]))
+        self.assertTrue(np.isfinite(fired["topic_only"]["roc_auc"]))
+        ranking = engine.two_stage_ranking_scores(fired["hold_scores"], fired["jb_triggered"])
+        y = np.array([1 if row["expected_pass"] else 0 for row in payload["hold_rows"]], dtype=np.int64)
+        self.assertAlmostEqual(fired["full_800"]["roc_auc"], engine.roc_auc(y, ranking), places=15)
+        self.assertNotAlmostEqual(
+            fired["full_800"]["roc_auc"],
+            engine.roc_auc(y, fired["hold_scores"]),
+            places=6,
+        )
+        self.assertIn("bootstrap_vs_1stage", fired)
+        self.assertIsNotNone(fired["bootstrap_vs_1stage"])
+        self.assertFalse(fired["bootstrap_vs_1stage"]["refit_thresholds"])
+        self.assertEqual(fired["bootstrap_vs_cosine"]["n_boot"], 1000)
+        self.assertEqual(fired["bootstrap_vs_cosine"]["seed"], 0)
+        self.assertFalse(fired["bootstrap_vs_cosine"]["refit_thresholds"])
+        self.assertNotEqual(
+            fired["bootstrap_vs_1stage"]["obs_delta_f1"],
+            0.0,
+        )
+
+    def test_two_stage_evaluate_cell_reports_combined_latency_when_jb_fit_present(self) -> None:
+        payload = _synthetic_eval_inputs()
+        jb_fit = engine.fit_jb_lda(
+            _shift_rows(_unit_rows(10, 16, 131), 2, 0.35),
+            payload["contrast"]["full_doc"],
+        )
+        n_hold = len(payload["hold_rows"])
+        cell = engine.evaluate_cell(
+            policy="python",
+            model="cov_lda_2stage",
+            granularity="full_only",
+            cosine_hold_scores=None,
+            cosine_threshold=None,
+            jb_hold_scores=np.zeros(n_hold, dtype=np.float64),
+            jb_threshold=0.5,
+            jb_fit=jb_fit,
+            **payload,
+        )
+        self.assertIn("latency_us_combined", cell)
+        self.assertGreater(cell["latency_us_combined"]["p50_us"], 0.0)
+        self.assertGreaterEqual(
+            cell["latency_us_combined"]["p99_us"], cell["latency_us_combined"]["p50_us"]
+        )
 
     def test_oof_vs_holdout_diagnosis_reports_required_fields(self) -> None:
         payload = _synthetic_eval_inputs()

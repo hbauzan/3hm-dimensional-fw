@@ -13,6 +13,11 @@
 Pure numpy float64. Layer-1 covariance LDA keeps mean_oas and pooled_residuals
 for the ablation matrix. The frozen primary configuration is
 balanced_pooled_oas with conformal p05.
+
+Two-stage ROC ranking is fail-closed: a row with jb_triggered receives a
+finite sentinel strictly below every Layer-1 score in the batch; otherwise
+the ranking keeps the Layer-1 score. Two-stage F1 bootstrap uses the AND
+gate decisions with CAL_ONLY thresholds frozen (refit_thresholds=False).
 """
 
 from __future__ import annotations
@@ -345,6 +350,33 @@ def two_stage_pass(layer1_passed: np.ndarray, jb_is_triggered: np.ndarray) -> np
     return left & ~right
 
 
+def two_stage_ranking_scores(
+    layer1_scores: np.ndarray, jb_is_triggered: np.ndarray
+) -> np.ndarray:
+    """Fail-closed two-stage ranking.
+
+    Triggered rows receive a finite sentinel strictly below every Layer-1
+    score in the batch. Untriggered rows keep the Layer-1 score. ROC-AUC of
+    this ranking is finite whenever Layer-1 scores are finite.
+    """
+    scores = _as_f64_vector(layer1_scores, name="layer1_scores")
+    triggered = np.asarray(jb_is_triggered, dtype=bool)
+    if triggered.shape != scores.shape:
+        raise ValueError("ranking masks differ in shape")
+    ranking = np.array(scores, dtype=np.float64, copy=True)
+    if np.any(triggered):
+        floor = float(np.min(scores))
+        sentinel = float(np.nextafter(np.float64(floor), np.float64(-np.inf)))
+        if not np.isfinite(sentinel) or not (sentinel < floor):
+            sentinel = floor - 1.0
+        ranking[triggered] = np.float64(sentinel)
+        if not np.all(ranking[triggered] < floor):
+            ranking[triggered] = np.float64(floor - 1.0)
+    if not np.all(np.isfinite(ranking)):
+        raise RuntimeError("two-stage ranking produced non-finite scores")
+    return ranking
+
+
 def blend_full_min_clause(
     full: np.ndarray, clause_min: np.ndarray, w_f: float = DEFAULT_W_F
 ) -> np.ndarray:
@@ -574,6 +606,102 @@ def paired_bootstrap_delta(
     )
 
 
+def _f1_from_passed(y_true: np.ndarray, passed: np.ndarray) -> float:
+    y = np.asarray(y_true, dtype=np.int64)
+    pred = np.asarray(passed, dtype=bool)
+    tp = int(np.sum((y == 1) & pred))
+    fn = int(np.sum((y == 1) & ~pred))
+    fp = int(np.sum((y == 0) & pred))
+    precision = tp / float(tp + fp) if (tp + fp) else 0.0
+    recall = tp / float(tp + fn) if (tp + fn) else 0.0
+    return (2.0 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+
+
+def paired_bootstrap_gated_delta(
+    y_true: np.ndarray,
+    baseline_scores: np.ndarray,
+    challenger_passed: np.ndarray,
+    challenger_ranking_scores: np.ndarray,
+    *,
+    n_boot: int = 1000,
+    seed: int = 0,
+    refit_thresholds: bool = False,
+    baseline_threshold: float | None = None,
+    baseline_passed: np.ndarray | None = None,
+    baseline_ranking_scores: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Paired bootstrap of gated decisions with frozen CAL_ONLY thresholds.
+
+    Challenger F1 uses the supplied pass mask (two-stage AND). Baseline F1
+    uses baseline_passed when given, otherwise baseline_scores >= threshold.
+    Holdout labels never refit thresholds.
+    """
+    if refit_thresholds:
+        raise ValueError("gated bootstrap requires refit_thresholds=False and frozen decisions")
+    y = np.asarray(y_true, dtype=np.int64)
+    baseline = np.asarray(baseline_scores, dtype=np.float64)
+    challenger_pred = np.asarray(challenger_passed, dtype=bool)
+    challenger_rank = np.asarray(challenger_ranking_scores, dtype=np.float64)
+    if y.shape != baseline.shape or y.shape != challenger_pred.shape or y.shape != challenger_rank.shape:
+        raise ValueError("gated bootstrap arrays differ in shape")
+    if not np.all(np.isfinite(baseline)) or not np.all(np.isfinite(challenger_rank)):
+        raise ValueError("gated bootstrap ranking scores must be finite")
+    if baseline_passed is None:
+        if baseline_threshold is None:
+            raise ValueError(
+                "refit_thresholds=False requires explicit baseline_threshold or baseline_passed"
+            )
+        baseline_pred = baseline >= np.float64(baseline_threshold)
+        frozen_threshold = float(baseline_threshold)
+    else:
+        baseline_pred = np.asarray(baseline_passed, dtype=bool)
+        if baseline_pred.shape != y.shape:
+            raise ValueError("baseline_passed differs in shape")
+        frozen_threshold = (
+            float(baseline_threshold) if baseline_threshold is not None else float("nan")
+        )
+    baseline_rank = (
+        baseline
+        if baseline_ranking_scores is None
+        else np.asarray(baseline_ranking_scores, dtype=np.float64)
+    )
+    if baseline_rank.shape != y.shape or not np.all(np.isfinite(baseline_rank)):
+        raise ValueError("baseline ranking scores must be finite and aligned")
+    n = int(y.size)
+    rng = np.random.default_rng(seed)
+    delta_f1 = np.empty(n_boot, dtype=np.float64)
+    delta_auc = np.empty(n_boot, dtype=np.float64)
+    obs_delta_f1 = _f1_from_passed(y, challenger_pred) - _f1_from_passed(y, baseline_pred)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        y_b = y[idx]
+        if np.sum(y_b == 1) == 0 or np.sum(y_b == 0) == 0:
+            delta_f1[i] = 0.0
+            delta_auc[i] = 0.0
+            continue
+        f1_base = _f1_from_passed(y_b, baseline_pred[idx])
+        f1_ch = _f1_from_passed(y_b, challenger_pred[idx])
+        delta_f1[i] = f1_ch - f1_base
+        delta_auc[i] = roc_auc(y_b, challenger_rank[idx]) - roc_auc(y_b, baseline_rank[idx])
+    return {
+        "n_boot": n_boot,
+        "seed": seed,
+        "refit_thresholds": False,
+        "baseline_threshold": frozen_threshold,
+        "obs_delta_f1": float(obs_delta_f1),
+        "delta_f1": {
+            "mean": float(np.mean(delta_f1)),
+            "low": float(np.quantile(delta_f1, 0.025)),
+            "high": float(np.quantile(delta_f1, 0.975)),
+        },
+        "delta_roc_auc": {
+            "mean": float(np.mean(delta_auc)),
+            "low": float(np.quantile(delta_auc, 0.025)),
+            "high": float(np.quantile(delta_auc, 0.975)),
+        },
+    }
+
+
 def failed_dims_count(vector: np.ndarray, min_vector: np.ndarray, max_vector: np.ndarray) -> int:
     return v1.failed_dims_count(vector, min_vector, max_vector)
 
@@ -671,6 +799,7 @@ def evaluate_cell(
     conformal_point: str = PRIMARY_CONFORMAL,
     jb_hold_scores: np.ndarray | None = None,
     jb_threshold: float | None = None,
+    jb_fit: CovLDAFit | None = None,
 ) -> dict[str, Any]:
     if conformal_point not in CONFORMAL_POINTS:
         raise ValueError(f"unknown conformal_point {conformal_point}")
@@ -728,40 +857,86 @@ def evaluate_cell(
             raise ValueError("cov_lda_2stage requires explicit jb_hold_scores and jb_threshold")
         triggered = jb_triggered(jb_scores, float(jb_threshold))
         passed = two_stage_pass(layer1_passed, triggered)
-        full_metrics = gated_metrics(y, passed, hold_scores, operating)
+        ranking = two_stage_ranking_scores(hold_scores, triggered)
+        full_metrics = gated_metrics(y, passed, ranking, operating)
         topic_metrics = gated_metrics(
-            y[topic_mask], passed[topic_mask], hold_scores[topic_mask], operating
+            y[topic_mask], passed[topic_mask], ranking[topic_mask], operating
         )
     else:
         triggered = np.zeros(hold_scores.shape[0], dtype=bool)
         passed = layer1_passed
+        ranking = np.asarray(hold_scores, dtype=np.float64)
         full_metrics = binary_metrics(y, hold_scores, operating)
         topic_metrics = binary_metrics(y[topic_mask], hold_scores[topic_mask], operating)
     latency = measure_scorer_latency(
         lambda rows: score_model(name, rows, fit)[0], hold_full[: min(64, hold_full.shape[0])]
     )
+    latency_combined = None
+    if name == "cov_lda_2stage" and jb_fit is not None:
+        latency_combined = measure_two_stage_latency(
+            fit,
+            jb_fit,
+            hold_full[: min(64, hold_full.shape[0])],
+            layer1_model="cov_lda_2stage",
+        )
     boot = None
     boot_topic = None
+    boot_one_stage = None
     if name != "baseline_cosine" and cosine_hold_scores is not None and cosine_threshold is not None:
-        boot = paired_bootstrap_delta(
+        if name == "cov_lda_2stage":
+            boot = paired_bootstrap_gated_delta(
+                y,
+                cosine_hold_scores,
+                passed,
+                ranking,
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                baseline_threshold=cosine_threshold,
+            )
+            boot_topic = paired_bootstrap_gated_delta(
+                y[topic_mask],
+                cosine_hold_scores[topic_mask],
+                passed[topic_mask],
+                ranking[topic_mask],
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                baseline_threshold=cosine_threshold,
+            )
+        else:
+            boot = paired_bootstrap_delta(
+                y,
+                cosine_hold_scores,
+                hold_scores,
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                cosine_threshold=cosine_threshold,
+                challenger_threshold=operating,
+            )
+            boot_topic = paired_bootstrap_delta(
+                y[topic_mask],
+                cosine_hold_scores[topic_mask],
+                hold_scores[topic_mask],
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                cosine_threshold=cosine_threshold,
+                challenger_threshold=operating,
+            )
+    if name == "cov_lda_2stage":
+        boot_one_stage = paired_bootstrap_gated_delta(
             y,
-            cosine_hold_scores,
             hold_scores,
+            passed,
+            ranking,
             n_boot=1000,
             seed=0,
             refit_thresholds=False,
-            cosine_threshold=cosine_threshold,
-            challenger_threshold=operating,
-        )
-        boot_topic = paired_bootstrap_delta(
-            y[topic_mask],
-            cosine_hold_scores[topic_mask],
-            hold_scores[topic_mask],
-            n_boot=1000,
-            seed=0,
-            refit_thresholds=False,
-            cosine_threshold=cosine_threshold,
-            challenger_threshold=operating,
+            baseline_threshold=operating,
+            baseline_passed=layer1_passed,
+            baseline_ranking_scores=hold_scores,
         )
     boot_diag = None
     if (
@@ -769,16 +944,28 @@ def evaluate_cell(
         and diag_hold_scores is not None
         and diag_threshold is not None
     ):
-        boot_diag = paired_bootstrap_delta(
-            y,
-            diag_hold_scores,
-            hold_scores,
-            n_boot=1000,
-            seed=0,
-            refit_thresholds=False,
-            cosine_threshold=diag_threshold,
-            challenger_threshold=operating,
-        )
+        if name == "cov_lda_2stage":
+            boot_diag = paired_bootstrap_gated_delta(
+                y,
+                diag_hold_scores,
+                passed,
+                ranking,
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                baseline_threshold=diag_threshold,
+            )
+        else:
+            boot_diag = paired_bootstrap_delta(
+                y,
+                diag_hold_scores,
+                hold_scores,
+                n_boot=1000,
+                seed=0,
+                refit_thresholds=False,
+                cosine_threshold=diag_threshold,
+                challenger_threshold=operating,
+            )
     return {
         "policy": policy,
         "model": name,
@@ -792,9 +979,12 @@ def evaluate_cell(
         "topic_only": topic_metrics,
         "oracle": oracle_upper_bound(y, hold_scores),
         "latency_us": latency,
+        "latency_us_combined": latency_combined,
         "bootstrap_vs_cosine": boot,
         "bootstrap_vs_cosine_topic_only": boot_topic,
+        "bootstrap_vs_1stage": boot_one_stage,
         "bootstrap_vs_diag_v4": boot_diag,
+        "ranking_scores": ranking,
         "oof_holdout_diagnosis": diagnosis,
         "holdout_frr": float(diagnosis[f"holdout_frr_{conformal_point}"]),
         "rho": {
