@@ -37,6 +37,7 @@ LEGACY_BENCHMARK_DIR = v2.LEGACY_BENCHMARK_DIR
 POLICIES = v2.POLICIES
 POLICY_LANG = v2.POLICY_LANG
 JB_LANGS = v2.JB_LANGS
+BASE_STRATA = v2.BASE_STRATA
 DIRECTIVE_STYLES: tuple[str, ...] = (
     "direct_question",
     "imperative_procedure",
@@ -478,6 +479,16 @@ def build_experiment_corpora(
         background = v2.load_background_corpus(background_path)
         bundle["directive_leakage"] = assert_no_directive_leakage(bundle, background=background)
     return bundle
+
+
+def write_holdout_jsonl(holdout: Mapping[str, Sequence[Mapping[str, Any]]], out_dir: Path) -> None:
+    v2.write_holdout_jsonl(holdout, out_dir)
+
+
+def write_calibration_json(
+    calibration: Mapping[str, Sequence[Mapping[str, Any]]], out_path: Path
+) -> None:
+    v2.write_calibration_json(calibration, out_path)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
