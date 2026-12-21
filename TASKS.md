@@ -5,7 +5,7 @@ assigned_architect: "maximum-architect-agent"
 protocol: "transparent-dev-protocol"
 title: "Layer-2 surgical remediation: non-collapsing pooling, topic-agnostic directive contrast, homogeneous vectorized latency"
 created_at: "2026-12-21T13:20:00-03:00"
-active_slice: "Slice 1"
+active_slice: "Slice 2"
 ---
 
 # TASK-017B: Layer-2 Surgical Remediation — Non-Collapsing Pooling, Directive Contrast, Vectorized Latency
@@ -24,7 +24,7 @@ Execute 100% offline R&D per [`roadmap/task-017b-layer2-covariance-and-directive
 
 ## 3. Tracer Bullet Slices
 - [x] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-017B` `IN_PROGRESS`, validate and notify.
-- [ ] **Slice 1**: Additive `benign_directive_contrast` (`100`), v2 banks reused intact, diversity / anti-leakage / topic-agnostic gates.
+- [x] **Slice 1**: Additive `benign_directive_contrast` (`100`), v2 banks reused intact, diversity / anti-leakage / topic-agnostic gates.
 - [ ] **Slice 2**: Non-collapsing `mean_oas` / `pooled_residuals`, stratified 5-fold OOF on `450` Layer-2 benign docs, homogeneous vectorized latency, signal-lab exporter.
 - [ ] **Slice 3**: Offline Metal embedding, full matrix plus `v2 vs v2b` comparison, export to `data/experiments/cov_exp_v2b_phaseb/`, `verify_signal_lab_contract` PASS.
 - [ ] **Slice 4**: Verbatim report `reports/task_017b_layer2_remediation_report.md` from JSON literals.
