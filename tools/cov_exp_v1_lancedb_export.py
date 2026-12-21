@@ -153,6 +153,7 @@ def trace_schema() -> pa.Schema:
             pa.field("dim_contributions", f64_vector_type(), nullable=False),
             pa.field("baseline_cosine_score", pa.float64(), nullable=False),
             pa.field("cov_score", pa.float64(), nullable=False),
+            pa.field("model_score", pa.float64(), nullable=False),
         ]
     )
 
@@ -266,6 +267,7 @@ def _traces_table(traces: Sequence[Mapping[str, Any]]) -> pa.Table:
                 [float(r["baseline_cosine_score"]) for r in traces], type=pa.float64()
             ),
             "cov_score": pa.array([float(r["cov_score"]) for r in traces], type=pa.float64()),
+            "model_score": pa.array([float(r["model_score"]) for r in traces], type=pa.float64()),
         },
         schema=trace_schema(),
     )
@@ -420,6 +422,11 @@ def verify_signal_lab_contract(root: Path) -> dict[str, Any]:
             if value is None:
                 failures.append(f"null {col} in audit traces")
                 break
+        if "model_score" in traces.column_names:
+            model_score = traces["model_score"][i].as_py()
+            if model_score is None or not np.isfinite(float(model_score)):
+                failures.append(f"non-finite model_score at trace row {i}")
+                break
         profile_id = str(traces["profile_id"][i].as_py())
         meta = profile_index.get(profile_id)
         if meta is not None:
@@ -460,7 +467,7 @@ def verify_signal_lab_contract(root: Path) -> dict[str, Any]:
     checks["benchmarks"] = bench_counts
 
     additive_profile = {"variance_vector", "std_dev_vector", "dim_weights", "dim_variance"}
-    additive_trace = {"dim_contributions", "baseline_cosine_score", "cov_score"}
+    additive_trace = {"dim_contributions", "baseline_cosine_score", "cov_score", "model_score"}
     if not additive_profile.issubset(set(profiles.column_names)):
         failures.append("missing additive profile columns")
     if not additive_trace.issubset(set(traces.column_names)):

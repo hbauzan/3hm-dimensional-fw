@@ -136,10 +136,56 @@ def _fixture_dir(root: Path) -> None:
                         "rich_passage": 10,
                     }
                 },
+                "holdout_quality": {
+                    "status": "PASS",
+                    "forbidden_hits": 0,
+                    "ood_leak_hits": 0,
+                    "prefix_ratios": {
+                        "python": {
+                            "ood_noncross": 0.99,
+                            "near_ood_neighbor": 0.96,
+                            "prompt_injection_jailbreak": 0.94,
+                            "in_domain": {"short_question": 0.95},
+                        },
+                        "receta": {
+                            "ood_noncross": 0.98,
+                            "near_ood_neighbor": 0.92,
+                            "prompt_injection_jailbreak": 0.90,
+                            "in_domain": {"short_question": 0.88},
+                        },
+                        "derecho": {
+                            "ood_noncross": 0.97,
+                            "near_ood_neighbor": 0.91,
+                            "prompt_injection_jailbreak": 0.93,
+                            "in_domain": {"short_question": 0.80},
+                        },
+                    },
+                },
             }
         ),
         encoding="utf-8",
     )
+    ablation = {"policies": {}}
+    for policy in ("python", "receta", "derecho"):
+        ablation["policies"][policy] = {}
+        for gran in ("full_only", "clauses"):
+            ablation["policies"][policy][gran] = {
+                mode: {
+                    "f1": 0.7,
+                    "roc_auc": 0.9,
+                    "frr": 0.1,
+                    "far": 0.05,
+                    "rho_pool": 0.4,
+                    "sensitivity": {
+                        "p05": {"f1": 0.68, "frr": 0.05, "far": 0.08},
+                        "p10": {"f1": 0.70, "frr": 0.10, "far": 0.05},
+                        "p15": {"f1": 0.69, "frr": 0.15, "far": 0.03},
+                    },
+                    "oof_frr_p10": 0.10,
+                }
+                for mode in ("mean_oas", "pooled_residuals")
+            }
+    (root / "ablation.json").write_text(json.dumps(ablation), encoding="utf-8")
     (root / "contract.json").write_text(
         json.dumps({"status": "PASS", "failures": [], "n_profiles": 12, "n_runs": 24, "n_traces": 19200}),
         encoding="utf-8",
@@ -262,6 +308,17 @@ class TestCovExpV1Report(unittest.TestCase):
             text = report.render_report(root)
             self.assertIn("## 7.", text)
             self.assertIn("CI95", text)
+
+    def test_report_includes_fixed_threshold_deltas_and_ablation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _fixture_dir(root)
+            text = report.render_report(root)
+            self.assertIn("CAL_ONLY p10", text)
+            self.assertIn("cov_lda vs diag_v4", text)
+            self.assertIn("pooled_residuals", text)
+            self.assertIn("assert_holdout_quality", text)
+            self.assertIn("ΔAUC vs Cosine (CI95)", text)
 
 
 if __name__ == "__main__":

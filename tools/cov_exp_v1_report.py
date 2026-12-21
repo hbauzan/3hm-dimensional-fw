@@ -70,7 +70,7 @@ def delta_cell(cell: Mapping[str, Any], key: str) -> str:
 
 def render_master_table(index: Mapping[tuple[str, str, str], Mapping[str, Any]], block: str) -> list[str]:
     lines = [
-        "| policy | gran | model | F1 | ΔF1 vs Cosine (CI95) | ROC-AUC | ΔAUC vs Cosine | FRR | FAR | OOD FAR | Cross-Topic OOD FAR | Near-OOD FAR | code_snippet FRR | latency p50/p99 µs |",
+        "| policy | gran | model | F1 | ΔF1 vs Cosine (CI95) | ROC-AUC | ΔAUC vs Cosine (CI95) | FRR | FAR | OOD FAR | Cross-Topic OOD FAR | Near-OOD FAR | code_snippet FRR | latency p50/p99 µs |",
         "| :--- | :--- | :--- | ---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     metric_key = "full_800" if block == "Full 800" else "topic_only"
@@ -133,6 +133,7 @@ def render_report(scratch: Path) -> str:
     ncal = load_json(scratch / "ncal.json")
     diagnostics = load_json(scratch / "diagnostics.json")
     corpora = load_json(scratch / "corpora_summary.json")
+    ablation = load_json(scratch / "ablation.json")
     contract = load_json(scratch / "contract.json")
     contract_txt = (scratch / "contract.txt").read_text(encoding="utf-8")
     phase0 = load_json(scratch / "phase0.json")
@@ -145,7 +146,36 @@ def render_report(scratch: Path) -> str:
     lines.append("")
     lines.append("### Full 800")
     lines.append("")
+    lines.append("Umbrales fijos `CAL_ONLY p10`. ΔF1 y ΔAUC vs Cosine usan bootstrap pareado sin reajustar umbrales sobre el holdout.")
+    lines.append("")
     lines.extend(render_master_table(index, "Full 800"))
+    lines.append("")
+    lines.append("### cov_lda vs diag_v4")
+    lines.append("")
+    lines.append("| policy | gran | ΔF1 CI95 | ΔAUC CI95 |")
+    lines.append("| :--- | :--- | :--- | :--- |")
+    for policy in POLICIES:
+        for gran in GRANS:
+            cell = index[(policy, gran, "cov_lda")]
+            boot = need(cell, "bootstrap_vs_diag_v4")
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        tick(policy),
+                        tick(gran),
+                        (
+                            f"{lit(need(boot, 'delta_f1', 'mean'))} "
+                            f"[{lit(need(boot, 'delta_f1', 'low'))}, {lit(need(boot, 'delta_f1', 'high'))}]"
+                        ),
+                        (
+                            f"{lit(need(boot, 'delta_roc_auc', 'mean'))} "
+                            f"[{lit(need(boot, 'delta_roc_auc', 'low'))}, {lit(need(boot, 'delta_roc_auc', 'high'))}]"
+                        ),
+                    ]
+                )
+                + " |"
+            )
     lines.append("")
     lines.append("### Topic-Only")
     lines.append("")
@@ -213,6 +243,27 @@ def render_report(scratch: Path) -> str:
                 )
                 + " |"
             )
+    quality = corpora.get("holdout_quality") or summary.get("holdout_quality")
+    if quality is None:
+        raise ReportError("missing key holdout_quality")
+    lines.append("")
+    lines.append("### `assert_holdout_quality`")
+    lines.append("")
+    lines.append(f"- status: {tick(need(quality, 'status'))}")
+    lines.append(f"- forbidden_hits: {tick(need(quality, 'forbidden_hits'))}")
+    lines.append(f"- ood_leak_hits: {tick(need(quality, 'ood_leak_hits'))}")
+    lines.append("")
+    lines.append("| policy | OOD non-cross prefix | near_ood prefix | jailbreak prefix | min IN_DOMAIN prefix |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: |")
+    ratios = need(quality, "prefix_ratios")
+    for policy in POLICIES:
+        block = need(ratios, policy)
+        in_domain = need(block, "in_domain")
+        min_in = min(float(v) for v in in_domain.values()) if in_domain else 0.0
+        lines.append(
+            f"| {tick(policy)} | {tick(need(block, 'ood_noncross'))} | {tick(need(block, 'near_ood_neighbor'))} | "
+            f"{tick(need(block, 'prompt_injection_jailbreak'))} | {tick(min_in)} |"
+        )
     lines.append("")
     lines.append("## 3. Curva de volumen `N_cal ∈ {10, 25, 50}`")
     lines.append("")
@@ -262,6 +313,59 @@ def render_report(scratch: Path) -> str:
     overlap = need(diagnostics, "overlap")
     for pair, row in overlap.items():
         lines.append(f"| {tick(pair)} | {tick(need(row, 'intersection'))} | {tick(need(row, 'jaccard'))} |")
+    lines.append("")
+    lines.append("### Ablación `mean_oas` vs `pooled_residuals`")
+    lines.append("")
+    lines.append("| policy | gran | pool_mode | F1 | ROC-AUC | FRR | FAR | ρ_pool | OOF FRR p10 | p05 F1/FRR/FAR | p10 F1/FRR/FAR | p15 F1/FRR/FAR |")
+    lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |")
+    policies_ab = need(ablation, "policies")
+    for policy in POLICIES:
+        for gran in GRANS:
+            for mode in ("mean_oas", "pooled_residuals"):
+                row = need(policies_ab, policy, gran, mode)
+                sens = need(row, "sensitivity")
+                def _sens(key: str) -> str:
+                    block = need(sens, key)
+                    return f"{lit(need(block, 'f1'))}/{lit(need(block, 'frr'))}/{lit(need(block, 'far'))}"
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        [
+                            tick(policy),
+                            tick(gran),
+                            tick(mode),
+                            tick(need(row, "f1")),
+                            tick(need(row, "roc_auc")),
+                            tick(need(row, "frr")),
+                            tick(need(row, "far")),
+                            tick(need(row, "rho_pool")),
+                            tick(need(row, "oof_frr_p10")),
+                            _sens("p05"),
+                            _sens("p10"),
+                            _sens("p15"),
+                        ]
+                    )
+                    + " |"
+                )
+    lines.append("")
+    improved = []
+    for policy in POLICIES:
+        mean_row = need(policies_ab, policy, "full_only", "mean_oas")
+        pool_row = need(policies_ab, policy, "full_only", "pooled_residuals")
+        if float(need(pool_row, "f1")) > float(need(mean_row, "f1")) and abs(
+            float(need(pool_row, "oof_frr_p10")) - 0.10
+        ) < abs(float(need(mean_row, "oof_frr_p10")) - 0.10):
+            improved.append(policy)
+    if improved:
+        lines.append(
+            "`pooled_residuals` mejora F1 de holdout y acerca el FRR OOF a 0.10 en: "
+            + ", ".join(f"`{name}`" for name in improved)
+            + "."
+        )
+    else:
+        lines.append(
+            "`pooled_residuals` no mejora de forma limpia la calibración de FRR y F1 frente a `mean_oas` en las celdas `full_only` medidas."
+        )
     lines.append("")
     lines.append("## 5. Forense de subtipos y errores")
     lines.append("")

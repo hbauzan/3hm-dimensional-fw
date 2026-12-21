@@ -20,7 +20,7 @@ Execute 100% offline R&D per [`roadmap/task-016-cov-subspace-small-corpus-800.ro
 - **Offline Loopback**: `HF_HUB_OFFLINE=1`. `tools/bge_m3_mps_server.py` on `127.0.0.1:8080`, `normalize=true`. `trap` cleanup on `EXIT`. Confirm `PORTS_8080_8088_CLOSED` afterward. Zero reads of `.env`.
 - **Isolated Experiment Writes**: experiment artifacts only under `data/experiments/cov_exp_v1/`. Scratch only under `/tmp/task_016_cov_exp/` and deleted before close. Disk floor `3,145,728` KiB.
 - **Authorship, Lexical & Staging Fence**: Sole author and committer `Héctor Andrés Bauzán Saavedra <hbauzan@gmail.com>`. Zero `Co-authored-by:` trailers. Zero mentions of external assistants, bots, agent brands, editors, IDEs, or external commercial model brands. Explicit `git add` of named paths. Never stage `.env`, `data/`, `audit_*`, `repomix-output.xml`, `.xlsx`, or `.parquet`.
-- **HALT**: After Slice 5, stop before any `git merge --no-ff` or `git push`.
+- **HALT**: After Slice 6, stop before any `git merge --no-ff` or `git push`.
 
 ## 3. Tracer Bullet Slices
 - [x] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-016` `IN_PROGRESS`, validate and notify.
@@ -29,3 +29,4 @@ Execute 100% offline R&D per [`roadmap/task-016-cov-subspace-small-corpus-800.ro
 - [x] **Slice 3**: Offline Metal embedding, full experiment, export to `data/experiments/cov_exp_v1/`, `verify_signal_lab_contract` PASS.
 - [x] **Slice 4**: Verbatim report `reports/task_016_cov_subspace_report.md` from JSON literals.
 - [x] **Slice 5**: Cleanup, full gates, `TASK-016` `DONE`, notify, halt before push or merge.
+- [x] **Slice 6**: Surgical remediation of holdout leakage, templated holdouts, signal-lab score granularity, and `pooled_residuals` ablation. Halt before push or merge.

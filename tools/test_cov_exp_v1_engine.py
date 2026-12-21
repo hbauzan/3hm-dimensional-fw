@@ -22,6 +22,7 @@ import pyarrow as pa
 
 import cov_exp_v1_engine as engine
 import cov_exp_v1_lancedb_export as export
+import cov_exp_v1_run as runner
 import fhv1_1_replay_v3 as v3
 
 DIM = 1024
@@ -207,6 +208,59 @@ class TestCalibrationAndMetrics(unittest.TestCase):
         self.assertIn("delta_roc_auc", result)
         self.assertLessEqual(result["delta_f1"]["low"], result["delta_f1"]["high"])
 
+    def test_bootstrap_fixed_thresholds_match_obs_delta_and_ignore_holdout_labels(self) -> None:
+        y = np.array([1] * 20 + [0] * 40, dtype=np.int64)
+        cosine = np.linspace(0.05, 0.95, 60, dtype=np.float64)
+        challenger = cosine + np.float64(0.04)
+        thr_base = 0.33
+        thr_ch = 0.41
+        result = engine.paired_bootstrap_delta(
+            y,
+            cosine,
+            challenger,
+            n_boot=40,
+            seed=0,
+            refit_thresholds=False,
+            cosine_threshold=thr_base,
+            challenger_threshold=thr_ch,
+        )
+        expected = (
+            engine.binary_metrics(y, challenger, thr_ch)["f1"]
+            - engine.binary_metrics(y, cosine, thr_base)["f1"]
+        )
+        self.assertAlmostEqual(result["obs_delta_f1"], expected, places=15)
+        self.assertEqual(result["cosine_threshold"], thr_base)
+        self.assertEqual(result["challenger_threshold"], thr_ch)
+        self.assertFalse(result["refit_thresholds"])
+        flipped = 1 - y
+        flipped_result = engine.paired_bootstrap_delta(
+            flipped,
+            cosine,
+            challenger,
+            n_boot=40,
+            seed=0,
+            refit_thresholds=False,
+            cosine_threshold=thr_base,
+            challenger_threshold=thr_ch,
+        )
+        self.assertEqual(flipped_result["cosine_threshold"], thr_base)
+        self.assertEqual(flipped_result["challenger_threshold"], thr_ch)
+
+    def test_run_evaluate_cell_disables_holdout_threshold_refit(self) -> None:
+        import inspect
+
+        source = inspect.getsource(runner.evaluate_cell)
+        self.assertIn("refit_thresholds=False", source)
+        self.assertNotIn("refit_thresholds=True", source)
+
+    def test_bootstrap_fixed_mode_requires_explicit_thresholds(self) -> None:
+        y = np.array([1, 1, 0, 0], dtype=np.int64)
+        scores = np.array([0.9, 0.8, 0.2, 0.1], dtype=np.float64)
+        with self.assertRaises(ValueError):
+            engine.paired_bootstrap_delta(
+                y, scores, scores, n_boot=8, seed=0, refit_thresholds=False
+            )
+
     def test_oracle_block_is_labeled(self) -> None:
         y = np.array([1, 1, 0, 0], dtype=np.int64)
         scores = np.array([0.9, 0.8, 0.2, 0.1], dtype=np.float64)
@@ -325,6 +379,7 @@ class TestExporterAndContract(unittest.TestCase):
                                 "total_chunks": n_prompts,
                                 "baseline_cosine_score": 0.5,
                                 "cov_score": 0.1,
+                                "model_score": 0.1,
                                 "dim_contributions": np.zeros(dim, dtype=np.float64),
                             }
                         )
@@ -368,6 +423,29 @@ class TestExporterAndContract(unittest.TestCase):
             report = export.verify_signal_lab_contract(root)
             self.assertEqual(report["status"], "FAIL")
             self.assertTrue(any("cascade" in item.lower() or "tuple" in item.lower() for item in report["failures"]))
+
+    def test_contract_fails_on_nonfinite_model_score(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cov_exp_v1"
+            self._synthetic_export(root)
+            import lancedb
+
+            db = lancedb.connect(str(root / "sf-lancedb"))
+            table = db.open_table("fhv1_audit_traces")
+            arrow = table.to_arrow()
+            scores = arrow["model_score"].to_pylist()
+            scores[0] = float("nan")
+            arrays = [arrow[name] for name in arrow.column_names if name != "model_score"]
+            names = [name for name in arrow.column_names if name != "model_score"]
+            rebuilt = pa.Table.from_arrays(
+                arrays + [pa.array(scores, type=pa.float64())],
+                names=names + ["model_score"],
+            )
+            db.drop_table("fhv1_audit_traces")
+            db.create_table("fhv1_audit_traces", rebuilt)
+            report = export.verify_signal_lab_contract(root)
+            self.assertEqual(report["status"], "FAIL")
+            self.assertTrue(any("model_score" in item for item in report["failures"]))
 
     def test_contract_fails_on_nan_vector(self) -> None:
         nan_vec = np.zeros(DIM, dtype=np.float64)
@@ -427,6 +505,64 @@ class TestExporterAndContract(unittest.TestCase):
             )
             row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(tuple(row.keys()), ("input_id", "category", "subtype", "expected_pass", "text"))
+
+    def test_export_payload_uses_run_granularity_scores(self) -> None:
+        holdouts = {}
+        hold_full = {}
+        cal_full = {}
+        cells = {}
+        for policy in ("python", "receta", "derecho"):
+            holdouts[policy] = [
+                {
+                    "input_id": f"{policy}-row-0000",
+                    "category": "IN_DOMAIN_VALID",
+                    "subtype": "short_question",
+                    "expected_pass": True,
+                    "text": f"{policy} prompt",
+                }
+            ]
+            hold_full[policy] = np.zeros((1, DIM), dtype=np.float64)
+            cal_full[policy] = np.zeros((2, DIM), dtype=np.float64)
+            for gran, cosine_score, lda_score in (
+                ("full_only", 0.11, 0.21),
+                ("clauses", 0.31, 0.41),
+            ):
+                for model, model_score in (
+                    ("baseline_cosine", cosine_score),
+                    ("diag_v4", 0.51),
+                    ("cov_oneclass", 0.61),
+                    ("cov_lda", lda_score),
+                ):
+                    cells[(policy, model, gran)] = {
+                        "passed": np.array([True]),
+                        "hold_scores": np.array([model_score], dtype=np.float64),
+                        "hold_contrib": np.zeros((1, DIM), dtype=np.float64),
+                        "dim_weights": np.zeros(DIM, dtype=np.float64),
+                        "full_800": {"f1": 1.0},
+                        "topic_only": {"f1": 1.0},
+                        "thresholds": {"p10": 0.0},
+                    }
+        _profiles, _runs, traces = runner.build_export_payload(cells, holdouts, hold_full, cal_full)
+        python_clause = next(
+            row
+            for row in traces
+            if row["policy_id"] == "python"
+            and row["eval_granularity"] == "clauses"
+            and row["profile_id"] == engine.profile_id_for("python", "cov_lda")
+        )
+        self.assertAlmostEqual(python_clause["baseline_cosine_score"], 0.31)
+        self.assertAlmostEqual(python_clause["cov_score"], 0.41)
+        self.assertAlmostEqual(python_clause["model_score"], 0.41)
+        python_full = next(
+            row
+            for row in traces
+            if row["policy_id"] == "python"
+            and row["eval_granularity"] == "full_only"
+            and row["profile_id"] == engine.profile_id_for("python", "baseline_cosine")
+        )
+        self.assertAlmostEqual(python_full["baseline_cosine_score"], 0.11)
+        self.assertAlmostEqual(python_full["cov_score"], 0.21)
+        self.assertAlmostEqual(python_full["model_score"], 0.11)
 
     def test_profile_id_scheme_matches_roadmap(self) -> None:
         self.assertEqual(engine.profile_id_for("python", "cov_lda"), "python-v1-cov-lda-n50")

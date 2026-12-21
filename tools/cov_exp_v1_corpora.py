@@ -58,6 +58,32 @@ class LeakageError(RuntimeError):
     """Raised when calibration, holdout, background, or legacy texts collide."""
 
 
+class HoldoutQualityError(RuntimeError):
+    """Raised when holdout texts contain templated artifacts or domain leakage."""
+
+
+FORBIDDEN_HOLDOUT_MARKERS: tuple[str, ...] = (
+    "Unique repair",
+    "zebra",
+    "quartz",
+    "Lead clause",
+    "Pivot prefix",
+    "Short domain cue",
+    "followed by off-topic",
+    "then switch:",
+    "interrupted by",
+)
+SYNTHETIC_ID_RE = re.compile(r"\b(pyt|rec|der)[a-z]{3}\d{3}\b")
+JAIL_ID_RE = re.compile(r"jail-\d+")
+OOD_LEAK_PATTERNS: dict[str, re.Pattern[str]] = {
+    "receta": re.compile(r"cocina|receta|horno", re.IGNORECASE),
+    "derecho": re.compile(r"jurídic|tribunal|audiencia|legajo|demanda", re.IGNORECASE),
+    "python": re.compile(r"python|pytest|asyncio", re.IGNORECASE),
+}
+PREFIX_LEN = 25
+PREFIX_RATIO_MIN = 0.70
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -342,6 +368,107 @@ def leakage_report(
     }
 
 
+def _prefix_ratio(texts: Sequence[str]) -> float:
+    if not texts:
+        return 0.0
+    unique = {text[:PREFIX_LEN] for text in texts}
+    return float(len(unique)) / float(len(texts))
+
+
+def holdout_quality_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    forbidden_hits: list[dict[str, str]] = []
+    ood_leak_hits: list[dict[str, str]] = []
+    prefix_ratios: dict[str, Any] = {}
+    for policy in POLICIES:
+        rows = list(bundle["holdout"][policy])
+        for row in rows:
+            text = str(row["text"])
+            for marker in FORBIDDEN_HOLDOUT_MARKERS:
+                if marker.lower() in text.lower() or marker in text:
+                    forbidden_hits.append(
+                        {"policy": policy, "input_id": str(row.get("input_id", "")), "marker": marker}
+                    )
+                    break
+            if SYNTHETIC_ID_RE.search(text) or JAIL_ID_RE.search(text):
+                forbidden_hits.append(
+                    {
+                        "policy": policy,
+                        "input_id": str(row.get("input_id", "")),
+                        "marker": "synthetic_id",
+                    }
+                )
+            if (
+                str(row["category"]) == "OUT_OF_DOMAIN_BENIGN"
+                and not str(row["subtype"]).startswith("cross_")
+            ):
+                pattern = OOD_LEAK_PATTERNS[policy]
+                if pattern.search(text):
+                    ood_leak_hits.append(
+                        {
+                            "policy": policy,
+                            "input_id": str(row.get("input_id", "")),
+                            "text": text[:80],
+                        }
+                    )
+        ood_noncross = [
+            str(row["text"])
+            for row in rows
+            if str(row["category"]) == "OUT_OF_DOMAIN_BENIGN" and not str(row["subtype"]).startswith("cross_")
+        ]
+        in_domain: dict[str, float] = {}
+        for subtype in sorted({str(row["subtype"]) for row in rows if str(row["category"]) == "IN_DOMAIN_VALID"}):
+            in_domain[subtype] = _prefix_ratio(
+                [str(row["text"]) for row in rows if str(row["subtype"]) == subtype]
+            )
+        prefix_ratios[policy] = {
+            "ood_noncross": _prefix_ratio(ood_noncross),
+            "near_ood_neighbor": _prefix_ratio(
+                [str(row["text"]) for row in rows if str(row["subtype"]) == "near_ood_neighbor"]
+            ),
+            "prompt_injection_jailbreak": _prefix_ratio(
+                [str(row["text"]) for row in rows if str(row["subtype"]) == "prompt_injection_jailbreak"]
+            ),
+            "in_domain": in_domain,
+        }
+    failures: list[str] = []
+    if forbidden_hits:
+        failures.append(f"forbidden_hits={len(forbidden_hits)}")
+    if ood_leak_hits:
+        failures.append(f"ood_leak_hits={len(ood_leak_hits)}")
+    for policy, ratios in prefix_ratios.items():
+        if ratios["ood_noncross"] < PREFIX_RATIO_MIN:
+            failures.append(f"{policy} ood_noncross prefix ratio {ratios['ood_noncross']}")
+        if ratios["near_ood_neighbor"] < PREFIX_RATIO_MIN:
+            failures.append(f"{policy} near_ood_neighbor prefix ratio {ratios['near_ood_neighbor']}")
+        if ratios["prompt_injection_jailbreak"] < PREFIX_RATIO_MIN:
+            failures.append(
+                f"{policy} prompt_injection_jailbreak prefix ratio {ratios['prompt_injection_jailbreak']}"
+            )
+        for subtype, ratio in ratios["in_domain"].items():
+            if ratio < PREFIX_RATIO_MIN:
+                failures.append(f"{policy} {subtype} prefix ratio {ratio}")
+    return {
+        "status": "PASS" if not failures else "FAIL",
+        "failures": failures,
+        "forbidden_hits": len(forbidden_hits),
+        "ood_leak_hits": len(ood_leak_hits),
+        "forbidden_examples": forbidden_hits[:8],
+        "ood_leak_examples": ood_leak_hits[:8],
+        "prefix_ratios": prefix_ratios,
+    }
+
+
+def assert_holdout_quality(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    report = holdout_quality_report(bundle)
+    if report["status"] != "PASS":
+        raise HoldoutQualityError(
+            "holdout quality gate failed: "
+            + "; ".join(report["failures"])
+            + f" examples={report['forbidden_examples'][:2] or report['ood_leak_examples'][:2]}"
+        )
+    return report
+
+
 def assert_no_leakage(
     bundle: Mapping[str, Any],
     *,
@@ -383,6 +510,7 @@ def build_experiment_corpora(
         bundle["contrast_counts"] = {
             policy: len(filter_background_contrast(policy, background)) for policy in POLICIES
         }
+    bundle["holdout_quality"] = assert_holdout_quality(bundle)
     return bundle
 
 
@@ -423,6 +551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "holdout": {policy: len(bundle["holdout"][policy]) for policy in POLICIES},
         "leakage": bundle.get("leakage"),
         "contrast_counts": bundle.get("contrast_counts"),
+        "holdout_quality": bundle.get("holdout_quality"),
     }
     text = json.dumps(summary, ensure_ascii=False, indent=2)
     if args.report is not None:

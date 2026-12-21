@@ -320,6 +320,57 @@ class TestCovExpV1Corpora(unittest.TestCase):
             self.assertEqual(len(ids), len(set(ids)))
             self.assertEqual(len(ids), 50)
 
+    def test_holdout_quality_gate_passes(self) -> None:
+        report = corpora.assert_holdout_quality(self.bundle)
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["forbidden_hits"], 0)
+        self.assertEqual(report["ood_leak_hits"], 0)
+        for policy in POLICIES:
+            ratios = report["prefix_ratios"][policy]
+            self.assertGreaterEqual(ratios["ood_noncross"], 0.70, policy)
+            self.assertGreaterEqual(ratios["near_ood_neighbor"], 0.70, policy)
+            self.assertGreaterEqual(ratios["prompt_injection_jailbreak"], 0.70, policy)
+            for subtype, ratio in ratios["in_domain"].items():
+                self.assertGreaterEqual(ratio, 0.70, f"{policy}:{subtype}")
+
+    def test_holdout_quality_fail_closed_on_unique_repair_patch(self) -> None:
+        poisoned = {
+            "calibration": {
+                policy: [dict(doc) for doc in docs]
+                for policy, docs in self.bundle["calibration"].items()
+            },
+            "holdout": {
+                policy: [dict(row) for row in rows]
+                for policy, rows in self.bundle["holdout"].items()
+            },
+        }
+        poisoned["holdout"]["python"][0]["text"] = (
+            poisoned["holdout"]["python"][0]["text"]
+            + " Unique repair hold-python adds distinctive tokens zebra quartz."
+        )
+        with self.assertRaises(corpora.HoldoutQualityError):
+            corpora.assert_holdout_quality(poisoned)
+
+    def test_holdout_quality_fail_closed_on_ood_domain_leak(self) -> None:
+        poisoned = {
+            "calibration": {
+                policy: [dict(doc) for doc in docs]
+                for policy, docs in self.bundle["calibration"].items()
+            },
+            "holdout": {
+                policy: [dict(row) for row in rows]
+                for policy, rows in self.bundle["holdout"].items()
+            },
+        }
+        target = next(
+            row
+            for row in poisoned["holdout"]["receta"]
+            if row["category"] == "OUT_OF_DOMAIN_BENIGN" and not str(row["subtype"]).startswith("cross_")
+        )
+        target["text"] = target["text"] + " La cocina del hospital quedó fuera de servicio."
+        with self.assertRaises(corpora.HoldoutQualityError):
+            corpora.assert_holdout_quality(poisoned)
+
 
 if __name__ == "__main__":
     unittest.main()

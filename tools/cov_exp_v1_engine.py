@@ -237,11 +237,17 @@ def score_cov_oneclass(
     return scores, contrib, maha_sq
 
 
-def fit_model(model: str, target: np.ndarray, contrast: np.ndarray | None) -> Any:
+def fit_model(
+    model: str,
+    target: np.ndarray,
+    contrast: np.ndarray | None,
+    *,
+    pool_mode: str = "mean_oas",
+) -> Any:
     if model == "cov_lda":
         if contrast is None:
             raise ValueError("cov_lda requires contrast")
-        return fit_cov_lda(target, contrast)
+        return fit_cov_lda(target, contrast, pool_mode=pool_mode)
     if model == "baseline_cosine":
         return fit_baseline_cosine(target)
     if model == "diag_v4":
@@ -406,13 +412,26 @@ def paired_bootstrap_delta(
     rng = np.random.default_rng(seed)
     delta_f1 = np.empty(n_boot, dtype=np.float64)
     delta_auc = np.empty(n_boot, dtype=np.float64)
-    base_cos_thr = (
-        float(np.quantile(cosine[y == 1], 0.10)) if cosine_threshold is None else float(cosine_threshold)
-    )
-    base_ch_thr = (
-        float(np.quantile(challenger[y == 1], 0.10))
-        if challenger_threshold is None
-        else float(challenger_threshold)
+    if not refit_thresholds:
+        if cosine_threshold is None or challenger_threshold is None:
+            raise ValueError(
+                "refit_thresholds=False requires explicit cosine_threshold and challenger_threshold"
+            )
+        if np.sum(y == 1) == 0:
+            raise ValueError("observed F1 requires at least one positive holdout label")
+        base_cos_thr = float(cosine_threshold)
+        base_ch_thr = float(challenger_threshold)
+    else:
+        base_cos_thr = (
+            float(np.quantile(cosine[y == 1], 0.10)) if cosine_threshold is None else float(cosine_threshold)
+        )
+        base_ch_thr = (
+            float(np.quantile(challenger[y == 1], 0.10))
+            if challenger_threshold is None
+            else float(challenger_threshold)
+        )
+    obs_delta_f1 = (
+        binary_metrics(y, challenger, base_ch_thr)["f1"] - binary_metrics(y, cosine, base_cos_thr)["f1"]
     )
     for i in range(n_boot):
         idx = rng.integers(0, n, size=n)
@@ -437,6 +456,9 @@ def paired_bootstrap_delta(
         "n_boot": n_boot,
         "seed": seed,
         "refit_thresholds": bool(refit_thresholds),
+        "cosine_threshold": float(base_cos_thr),
+        "challenger_threshold": float(base_ch_thr),
+        "obs_delta_f1": float(obs_delta_f1),
         "delta_f1": {
             "mean": float(np.mean(delta_f1)),
             "low": float(np.quantile(delta_f1, 0.025)),

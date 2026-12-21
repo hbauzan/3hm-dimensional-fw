@@ -251,6 +251,7 @@ def oof_document_scores(
     granularity: str,
     w_f: float,
     seed: int = 0,
+    pool_mode: str = "mean_oas",
 ) -> np.ndarray:
     n = cal_full.shape[0]
     n_folds = 5 if n >= 5 else max(2, n)
@@ -262,14 +263,19 @@ def oof_document_scores(
         held_idx = np.flatnonzero(folds == fold)
         train_full = cal_full[train_idx]
         if granularity == "full_only":
-            fit = engine.fit_model(model, train_full, contrast_full)
+            fit = engine.fit_model(model, train_full, contrast_full, pool_mode=pool_mode)
             scores, _ = engine.score_model(model, cal_full[held_idx], fit)
             oof[held_idx] = scores
             continue
         train_mask = np.isin(cal_owners, train_idx)
         remap = {int(old): new for new, old in enumerate(train_idx)}
         train_clause = cal_clause[train_mask]
-        fit = engine.fit_model(model, train_clause if train_clause.shape[0] >= 2 else train_full, contrast)
+        fit = engine.fit_model(
+            model,
+            train_clause if train_clause.shape[0] >= 2 else train_full,
+            contrast,
+            pool_mode=pool_mode,
+        )
         held_full = cal_full[held_idx]
         held_mask = np.isin(cal_owners, held_idx)
         held_clause = cal_clause[held_mask]
@@ -331,12 +337,19 @@ def evaluate_cell(
     cosine_hold_scores: np.ndarray | None,
     cosine_threshold: float | None,
     diag_hold_scores: np.ndarray | None = None,
+    diag_threshold: float | None = None,
+    pool_mode: str = "mean_oas",
 ) -> dict[str, Any]:
     contrast_fit = contrast["full_doc"] if granularity == "full_only" else contrast["clause_opt2c"]
     fit_matrix = cal_full if granularity == "full_only" else cal_clause
     if fit_matrix.shape[0] < 2:
         fit_matrix = cal_full
-    fit = engine.fit_model(model, fit_matrix, contrast_fit if model in ("cov_lda", "diag_v4") else None)
+    fit = engine.fit_model(
+        model,
+        fit_matrix,
+        contrast_fit if model in ("cov_lda", "diag_v4") else None,
+        pool_mode=pool_mode,
+    )
     oof = oof_document_scores(
         model,
         cal_full,
@@ -346,6 +359,7 @@ def evaluate_cell(
         contrast["clause_opt2c"],
         granularity=granularity,
         w_f=engine.DEFAULT_W_F,
+        pool_mode=pool_mode,
     )
     thresholds = engine.cal_only_thresholds(oof)
     hold_scores, hold_contrib = score_documents(
@@ -378,7 +392,7 @@ def evaluate_cell(
             hold_scores,
             n_boot=1000,
             seed=0,
-            refit_thresholds=True,
+            refit_thresholds=False,
             cosine_threshold=cosine_threshold,
             challenger_threshold=thresholds["p10"],
         )
@@ -388,19 +402,23 @@ def evaluate_cell(
             hold_scores[topic_mask],
             n_boot=1000,
             seed=0,
-            refit_thresholds=True,
+            refit_thresholds=False,
+            cosine_threshold=cosine_threshold,
+            challenger_threshold=thresholds["p10"],
         )
     else:
         boot_topic = None
     boot_diag = None
-    if model in ("cov_lda", "cov_oneclass") and diag_hold_scores is not None:
+    if model in ("cov_lda", "cov_oneclass") and diag_hold_scores is not None and diag_threshold is not None:
         boot_diag = engine.paired_bootstrap_delta(
             y,
             diag_hold_scores,
             hold_scores,
             n_boot=1000,
             seed=0,
-            refit_thresholds=True,
+            refit_thresholds=False,
+            cosine_threshold=diag_threshold,
+            challenger_threshold=thresholds["p10"],
         )
     w_f_diag = {}
     if granularity == "clauses":
@@ -459,6 +477,61 @@ def evaluate_cell(
         "fit": fit,
         "dim_weights": engine.dim_weights_for(model, fit),
         "oof_scores": oof,
+    }
+
+
+def evaluate_pool_ablation(
+    *,
+    policy: str,
+    granularity: str,
+    pool_mode: str,
+    cal_full: np.ndarray,
+    cal_clause: np.ndarray,
+    cal_owners: np.ndarray,
+    hold_rows: Sequence[Mapping[str, Any]],
+    hold_full: np.ndarray,
+    hold_clause: np.ndarray,
+    hold_owners: np.ndarray,
+    contrast: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    cell = evaluate_cell(
+        policy=policy,
+        model="cov_lda",
+        granularity=granularity,
+        cal_full=cal_full,
+        cal_clause=cal_clause,
+        cal_owners=cal_owners,
+        hold_rows=hold_rows,
+        hold_full=hold_full,
+        hold_clause=hold_clause,
+        hold_owners=hold_owners,
+        contrast=contrast,
+        cosine_hold_scores=None,
+        cosine_threshold=None,
+        pool_mode=pool_mode,
+    )
+    y = np.array([1 if row["expected_pass"] else 0 for row in hold_rows], dtype=np.int64)
+    sensitivity = {}
+    for key in ("p05", "p10", "p15"):
+        metrics = engine.binary_metrics(y, cell["hold_scores"], cell["thresholds"][key])
+        sensitivity[key] = {
+            "f1": metrics["f1"],
+            "frr": metrics["frr"],
+            "far": metrics["far"],
+            "threshold": metrics["threshold"],
+        }
+    oof = np.asarray(cell["oof_scores"], dtype=np.float64)
+    oof_frr = float(np.mean(oof < cell["thresholds"]["p10"]))
+    return {
+        "pool_mode": pool_mode,
+        "f1": cell["full_800"]["f1"],
+        "roc_auc": cell["full_800"]["roc_auc"],
+        "frr": cell["full_800"]["frr"],
+        "far": cell["full_800"]["far"],
+        "rho_pool": cell["rho"]["lda_pool"],
+        "oof_frr_p10": oof_frr,
+        "sensitivity": sensitivity,
+        "thresholds": cell["thresholds"],
     }
 
 
@@ -612,8 +685,11 @@ def build_export_payload(
                             "version": engine.MODEL_VERSION[model],
                             "total_inputs": len(holdouts[policy]),
                             "total_chunks": len(holdouts[policy]),
-                            "baseline_cosine_score": float(cell["cosine_scores"][i]),
-                            "cov_score": float(cell["lda_scores"][i]),
+                            "baseline_cosine_score": float(
+                                cells[(policy, "baseline_cosine", gran)]["hold_scores"][i]
+                            ),
+                            "cov_score": float(cells[(policy, "cov_lda", gran)]["hold_scores"][i]),
+                            "model_score": float(cell["hold_scores"][i]),
                             "dim_contributions": np.asarray(cell["hold_contrib"][i], dtype=np.float64),
                         }
                     )
@@ -634,6 +710,7 @@ def run_experiment(*, skip_embed: bool = False) -> dict[str, Any]:
         "leakage": bundle["leakage"],
         "contrast_counts": bundle["contrast_counts"],
         "registers": bundle["leakage"]["register_counts"],
+        "holdout_quality": bundle["holdout_quality"],
     })
     corpora.write_holdout_jsonl(bundle["holdout"], SCRATCH / "holdout")
     corpora.write_calibration_json(bundle["calibration"], SCRATCH / "calibration.json")
@@ -759,6 +836,7 @@ def run_experiment(*, skip_embed: bool = False) -> dict[str, Any]:
                     cosine_hold_scores=cosine_cache[(policy, gran)][0],
                     cosine_threshold=cosine_cache[(policy, gran)][1],
                     diag_hold_scores=diag_cell["hold_scores"],
+                    diag_threshold=diag_cell["thresholds"]["p10"],
                 )
                 cells[(policy, model, gran)] = cell
                 public_cells.append(strip_cell(cell))
@@ -771,6 +849,26 @@ def run_experiment(*, skip_embed: bool = False) -> dict[str, Any]:
             "top20_dim_variance": top_dims(embeddings[policy]["cal_full"].var(axis=0, ddof=1), 20),
             "top64_dims": [int(i) for i in np.argsort(-np.abs(lda_fit.weights))[:64]],
         }
+
+    ablation: dict[str, Any] = {"policies": {}}
+    for policy in POLICIES:
+        ablation["policies"][policy] = {}
+        for gran in GRANS:
+            ablation["policies"][policy][gran] = {}
+            for pool_mode in ("mean_oas", "pooled_residuals"):
+                ablation["policies"][policy][gran][pool_mode] = evaluate_pool_ablation(
+                    policy=policy,
+                    granularity=gran,
+                    pool_mode=pool_mode,
+                    cal_full=embeddings[policy]["cal_full"],
+                    cal_clause=embeddings[policy]["cal_clause"],
+                    cal_owners=embeddings[policy]["cal_owners"],
+                    hold_rows=bundle["holdout"][policy],
+                    hold_full=embeddings[policy]["hold_full"],
+                    hold_clause=embeddings[policy]["hold_clause"],
+                    hold_owners=embeddings[policy]["hold_owners"],
+                    contrast=contrasts[policy],
+                )
 
     overlap = {}
     for left in POLICIES:
@@ -821,11 +919,14 @@ def run_experiment(*, skip_embed: bool = False) -> dict[str, Any]:
         },
         "contract": contract,
         "experiment_root": str(EXPERIMENT_ROOT),
+        "ablation": ablation,
+        "holdout_quality": bundle["holdout_quality"],
     }
     dump_json(SCRATCH / "experiment_summary.json", summary)
     dump_json(SCRATCH / "cells.json", {"cells": public_cells})
     dump_json(SCRATCH / "ncal.json", ncal)
     dump_json(SCRATCH / "diagnostics.json", {"diagnostics": diagnostics, "overlap": overlap})
+    dump_json(SCRATCH / "ablation.json", ablation)
     return summary
 
 
