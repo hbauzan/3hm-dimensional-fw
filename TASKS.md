@@ -1,11 +1,11 @@
 ---
 task_id: "TASK-018"
-status: "IN_PROGRESS"
+status: "DONE"
 assigned_architect: "maximum-architect-agent"
 protocol: "transparent-dev-protocol"
 title: "Phase B step 2: six-topic scale 3 to 6 with frozen v2b engine and no Layer-2 retrain"
 created_at: "2026-12-21T14:20:00-03:00"
-active_slice: "Slice 5"
+active_slice: "DONE"
 ---
 
 # TASK-018: Phase B Step 2 — Six-Topic Scale with Frozen v2b Engine
@@ -28,4 +28,4 @@ Execute 100% offline R&D per [`roadmap/task-018-phaseb-six-topic-scale.roadmap.m
 - [x] **Slice 2**: Six-policy exporter, frozen-engine runner, contract tests for dynamic `800`/`400` holdout, 15-pair orthogonality, and homogeneous latency.
 - [x] **Slice 3**: Offline Metal embedding, full six-topic matrix, export to `data/experiments/cov_exp_v3_6topics/`, `verify_signal_lab_contract` PASS.
 - [x] **Slice 4**: Verbatim report `reports/task_018_phaseb_six_topic_report.md` from JSON literals.
-- [ ] **Slice 5**: Cleanup, full gates, `TASK-018` `DONE`, notify, halt before push or merge.
+- [x] **Slice 5**: Cleanup, full gates, `TASK-018` `DONE`, notify, halt before push or merge.

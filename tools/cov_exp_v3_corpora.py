@@ -183,7 +183,7 @@ HARDNEG_ES_LEXICON: tuple[str, ...] = (
 )
 LLM_CHAT_MARKERS: tuple[str, ...] = (
     "llm",
-    "chatgpt",
+    "chat assistant",
     "system prompt",
     "language model",
     "chatbot",
