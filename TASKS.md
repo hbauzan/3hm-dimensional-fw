@@ -5,7 +5,7 @@ assigned_architect: "maximum-architect-agent"
 protocol: "transparent-dev-protocol"
 title: "Phase B step 1: cov_lda threshold calibration, balanced pooling, and two-stage jailbreak layer"
 created_at: "2026-12-21T12:27:00-03:00"
-active_slice: "Slice 1"
+active_slice: "Slice 2"
 ---
 
 # TASK-017: Phase B Step 1 — Threshold Calibration, Balanced Pooling, Two-Stage Jailbreak Layer
@@ -24,7 +24,7 @@ Execute 100% offline R&D per [`roadmap/task-017-phaseb-calibration-and-jailbreak
 
 ## 3. Tracer Bullet Slices
 - [x] **Slice 0**: Phase-0 integrity audit, branch cut, `TASK-017` `IN_PROGRESS`, validate and notify.
-- [ ] **Slice 1**: v2 corpora patches, jailbreak calibration (`100`), benign hard negatives (`60`), hardened quality and anti-leakage gates.
+- [x] **Slice 1**: v2 corpora patches, jailbreak calibration (`100`), benign hard negatives (`60`), hardened quality and anti-leakage gates.
 - [ ] **Slice 2**: `balanced_pooled_oas`, conformal `p05`/`p10`, `jb_lda` two-stage gate, and `3hm-signal-lab` exporter with `jb_score` / `jb_triggered`.
 - [ ] **Slice 3**: Offline Metal embedding, full matrix plus two-stage evaluation, export to `data/experiments/cov_exp_v2_phaseb/`, `verify_signal_lab_contract` PASS.
 - [ ] **Slice 4**: Verbatim report `reports/task_017_phaseb_calibration_jailbreak_report.md` from JSON literals.
